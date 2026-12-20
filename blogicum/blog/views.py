@@ -1,70 +1,231 @@
-from django.shortcuts import get_object_or_404, render
-# Можно лучше:
-# При использовании часового пояса отличного от UTC, будет
-# выскакивать warning, поэтому лучше заменить время на это
-# from django.utils import timezone и использовать timezone вместо datetime.
-from django.utils.timezone import now
+from django.contrib.auth import get_user_model
+from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
+from django.core.paginator import Paginator
+from django.db.models import Count, Q
+from django.shortcuts import get_object_or_404, redirect
+from django.urls import reverse_lazy
+from django.utils import timezone
+from django.views.generic import (
+    CreateView, DeleteView, DetailView, ListView, UpdateView,
+)
 
-from core.constants import POSTS_BY_PAGE
-from .models import Category, Post
+from .forms import CommentForm, PostForm, UserUpdateForm
+from .models import Category, Comment, Post
 
-
-# Надо исправить:
-# Вызов now() на уровне модуля недопустим.
-# POSTS = Post.objects.filter(..., pub_date__lt=now(),) Так делать нельзя.
-# NOW = now()
-
-# Надо исправить:
-# Выносим повторяющийся код в функцию.
-# Можно лучше:
-# Можно рассказать про менеджеры моделей и queryset и вынести туда.
-def filtered_select_posts(posts):
-    # Можно лучше: Тут может быть queryset, а может быть Post.objects,
-    # лучше так, как тут, но нужно рассказать про эту версию.
-    # Можно лучше:
-    # Студенты проходили в теории оптимизацию запросов, напоминаем им об этом.
-    # https://django.fun/tutorials/select_related-i-prefetch_related-v-django/
-    return posts.select_related(
-        'author', 'category', 'location'
-    ).filter(
-        is_published=True,
-        pub_date__lte=now(),
-        category__is_published=True,
-    )
+User = get_user_model()
 
 
-def index(request):
-    post_list = filtered_select_posts(Post.objects)[:POSTS_BY_PAGE]
-    # Надо исправить:
-    # Тут чаще всего есть и сортировка и срез 5 постов, убираем сортировку
-    # в модель, а срез в константу.
-    return render(request, 'blog/index.html', {'post_list': post_list})
+class PostListView(ListView):
+    model = Post
+    template_name = 'blog/index.html'
+    context_object_name = 'post_list'
+    paginate_by = 10
+
+    def get_queryset(self):
+        return (
+            Post.objects
+            .select_related('author', 'category', 'location')
+            .filter(
+                is_published=True,
+                category__is_published=True,
+                pub_date__lte=timezone.now(),
+            )
+            .annotate(comment_count=Count('comments'))
+            .order_by('-pub_date')
+        )
 
 
-def post_detail(request, post_id):
-    # Надо исправить:
-    # Тут студенты часто в get_object_or_404 вставляют еще и filter,
-    # объясняем им, что шорткат может принимать так же несколько аргументов.
-    # Надо исправить:
-    # ВНИМАНИЕ! Студенты любят писать тут .values(), он тут не нужен,
-    # обсуждение тут https://app.pachca.com/chats?thread_id=1960571
-    post = get_object_or_404(
-        filtered_select_posts(Post.objects),
-        id=post_id
-    )
-    return render(request, 'blog/detail.html', {'post': post})
+class CategoryPostsView(ListView):
+    template_name = 'blog/category.html'
+    context_object_name = 'post_list'
+    paginate_by = 10
+
+    def get_queryset(self):
+        self.category = get_object_or_404(
+            Category, slug=self.kwargs['category_slug'], is_published=True,
+        )
+        return (
+            Post.objects
+            .select_related('author', 'category', 'location')
+            .filter(
+                category=self.category,
+                is_published=True,
+                pub_date__lte=timezone.now(),
+            )
+            .annotate(comment_count=Count('comments'))
+            .order_by('-pub_date')
+        )
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['category'] = self.category
+        return context
 
 
-def category_posts(request, category_slug):
-    category = get_object_or_404(
-        Category, slug=category_slug, is_published=True
-    )
-    # Можно лучше:
-    # Напоминаем, что достать посты можно из категории, используя related_name.
-    post_list = filtered_select_posts(category.posts)
-    # Надо исправить:
-    # Фильтрация по категории должна происходить по объекту, а не по слаг.
-    return render(request, 'blog/category.html', {
-        'post_list': post_list,
-        'category': category
-    })
+class PostDetailView(DetailView):
+    model = Post
+    template_name = 'blog/detail.html'
+    context_object_name = 'post'
+    pk_url_kwarg = 'post_id'
+
+    def get_queryset(self):
+        public = Q(
+            is_published=True,
+            category__is_published=True,
+            pub_date__lte=timezone.now(),
+        )
+        if self.request.user.is_authenticated:
+            return Post.objects.select_related(
+                'author', 'category', 'location',
+            ).filter(public | Q(author=self.request.user))
+        return Post.objects.select_related(
+            'author', 'category', 'location',
+        ).filter(public)
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['form'] = CommentForm()
+        context['comments'] = self.object.comments.select_related('author')
+        return context
+
+
+class ProfileView(DetailView):
+    model = User
+    template_name = 'blog/profile.html'
+    slug_field = 'username'
+    slug_url_kwarg = 'username'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['profile'] = self.object
+
+        posts = Post.objects.select_related(
+            'author', 'category', 'location',
+        ).filter(author=self.object)
+        if self.request.user != self.object:
+            posts = posts.filter(
+                is_published=True,
+                category__is_published=True,
+                pub_date__lte=timezone.now(),
+            )
+        posts = (
+            posts
+            .annotate(comment_count=Count('comments'))
+            .order_by('-pub_date')
+        )
+
+        paginator = Paginator(posts, 10)
+        context['page_obj'] = paginator.get_page(self.request.GET.get('page'))
+        return context
+
+
+class PostCreateView(LoginRequiredMixin, CreateView):
+    model = Post
+    form_class = PostForm
+    template_name = 'blog/create.html'
+
+    def form_valid(self, form):
+        form.instance.author = self.request.user
+        return super().form_valid(form)
+
+    def get_success_url(self):
+        return reverse_lazy(
+            'blog:profile', kwargs={'username': self.request.user.username},
+        )
+
+
+class PostUpdateView(LoginRequiredMixin, UserPassesTestMixin, UpdateView):
+    model = Post
+    form_class = PostForm
+    template_name = 'blog/create.html'
+    pk_url_kwarg = 'post_id'
+
+    def test_func(self):
+        return self.request.user == self.get_object().author
+
+    def handle_no_permission(self):
+        return redirect('blog:post_detail', post_id=self.kwargs['post_id'])
+
+    def get_success_url(self):
+        return self.object.get_absolute_url()
+
+
+class PostDeleteView(LoginRequiredMixin, UserPassesTestMixin, DeleteView):
+    model = Post
+    pk_url_kwarg = 'post_id'
+    template_name = 'blog/create.html'
+
+    def test_func(self):
+        return self.request.user == self.get_object().author
+
+    def handle_no_permission(self):
+        return redirect('blog:post_detail', post_id=self.kwargs['post_id'])
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['form'] = PostForm(instance=self.object)
+        return context
+
+    def get_success_url(self):
+        return reverse_lazy(
+            'blog:profile', kwargs={'username': self.request.user.username},
+        )
+
+
+class CommentCreateView(LoginRequiredMixin, CreateView):
+    model = Comment
+    form_class = CommentForm
+    pk_url_kwarg = 'post_id'
+
+    def form_valid(self, form):
+        post = get_object_or_404(Post, pk=self.kwargs['post_id'])
+        form.instance.author = self.request.user
+        form.instance.post = post
+        return super().form_valid(form)
+
+    def get_success_url(self):
+        return self.object.post.get_absolute_url()
+
+
+class CommentUpdateView(LoginRequiredMixin, UserPassesTestMixin, UpdateView):
+    model = Comment
+    form_class = CommentForm
+    pk_url_kwarg = 'comment_id'
+    template_name = 'blog/comment.html'
+
+    def test_func(self):
+        return self.request.user == self.get_object().author
+
+    def handle_no_permission(self):
+        return redirect('blog:post_detail', post_id=self.kwargs['post_id'])
+
+    def get_success_url(self):
+        return self.object.post.get_absolute_url()
+
+
+class CommentDeleteView(LoginRequiredMixin, UserPassesTestMixin, DeleteView):
+    model = Comment
+    pk_url_kwarg = 'comment_id'
+    template_name = 'blog/comment.html'
+
+    def test_func(self):
+        return self.request.user == self.get_object().author
+
+    def handle_no_permission(self):
+        return redirect('blog:post_detail', post_id=self.kwargs['post_id'])
+
+    def get_success_url(self):
+        return self.object.post.get_absolute_url()
+
+
+class ProfileUpdateView(LoginRequiredMixin, UpdateView):
+    form_class = UserUpdateForm
+    template_name = 'blog/user.html'
+
+    def get_object(self, queryset=None):
+        return self.request.user
+
+    def get_success_url(self):
+        return reverse_lazy(
+            'blog:profile', kwargs={'username': self.request.user.username},
+        )
